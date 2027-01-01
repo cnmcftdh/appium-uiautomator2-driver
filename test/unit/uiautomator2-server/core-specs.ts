@@ -331,6 +331,63 @@ describe('UiAutomator2Server', function () {
       sinon.assert.neverCalledWith(command, '/session', 'POST');
     });
 
+    it('stops instrumentation and force-stops server packages when startup times out', async function () {
+      const status = command.withArgs('/status').rejects(new Error('down'));
+      status.onFirstCall().callsFake(async () => {
+        processes[0].emit('line-stderr', 'runner stuck');
+        throw new Error('down');
+      });
+      adb.forceStop.resetHistory();
+      await assert.rejects(
+        settle(server.startSession({uiautomator2ServerLaunchTimeout: 3000})),
+        /cannot be initialized within 3000ms timeout[\s\S]*Instrumentation output:\nrunner stuck$/,
+      );
+      sinon.assert.calledOnce(processes[0].stop);
+      assert.equal(processes[0].listenerCount('line-stdout'), 0);
+      assert.equal(processes[0].listenerCount('line-stderr'), 0);
+      assert.equal((server as unknown as {startupOutput: unknown}).startupOutput, null);
+      assert.equal((server as unknown as {instrumentationProcess: unknown}).instrumentationProcess, null);
+      assert.equal((server as unknown as {instrumentationClosed: unknown}).instrumentationClosed, undefined);
+      // Cleanup ran once before launch and once after timeout
+      sinon.assert.calledWith(adb.forceStop, 'io.appium.uiautomator2.server');
+      sinon.assert.calledWith(adb.forceStop, 'io.appium.uiautomator2.server.test');
+      assert.equal(adb.forceStop.callCount, 4);
+    });
+
+    it('cleans up instrumentation and preserves the original error when POST /session fails', async function () {
+      const sessionErr = new Error('session creation failed');
+      command.withArgs('/status').resolves({ready: true});
+      command.withArgs('/session', 'POST').rejects(sessionErr);
+      adb.forceStop.resetHistory();
+      await assert.rejects(server.startSession({skipServerInstallation: true}), (err) => {
+        assert.equal(err, sessionErr);
+        return true;
+      });
+      sinon.assert.calledOnce(processes[0].stop);
+      assert.equal((server as unknown as {instrumentationProcess: unknown}).instrumentationProcess, null);
+      assert.equal(adb.forceStop.callCount, 4);
+    });
+
+    it('preserves the original POST /session error even when stopping instrumentation rejects', async function () {
+      const sessionErr = new Error('session creation failed');
+      adb.createSubProcess.callsFake(() => {
+        const proc = new FakeProcess(false);
+        proc.stop.rejects(new Error('stop failed'));
+        processes.push(proc);
+        return proc;
+      });
+      command.withArgs('/status').resolves({ready: true});
+      command.withArgs('/session', 'POST').rejects(sessionErr);
+      adb.forceStop.resetHistory();
+      await assert.rejects(server.startSession({skipServerInstallation: true}), (err) => {
+        assert.equal(err, sessionErr);
+        return true;
+      });
+      sinon.assert.calledOnce(processes[0].stop);
+      assert.equal((server as unknown as {instrumentationProcess: unknown}).instrumentationProcess, null);
+      assert.equal(adb.forceStop.callCount, 4);
+    });
+
     it('keeps complete lines from both streams on timeout', async function () {
       const status = command.withArgs('/status').rejects(new Error('down'));
       status.onFirstCall().callsFake(async () => {

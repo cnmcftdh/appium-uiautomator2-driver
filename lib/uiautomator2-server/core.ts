@@ -273,12 +273,14 @@ export class UiAutomator2Server {
         try {
           status = await this.waitForServerStatus(timeout);
         } catch {
-          throw this.createStartupError(
+          const startupErr = this.createStartupError(
             `The instrumentation process cannot be initialized within ${timeout}ms timeout. ` +
               'Make sure the application under test does not crash and investigate the logcat output. ' +
               `You could also try to increase the value of 'uiautomator2ServerLaunchTimeout' capability` +
               (await this.formatStartupOutput()),
           );
+          await this.cleanupFailedStartup();
+          throw startupErr;
         }
         if (status && !this.jwproxy.didInstrumentationExit) {
           this.touchReleaseSupported = status.supportsTouchRelease === true;
@@ -292,11 +294,13 @@ export class UiAutomator2Server {
 
       retries++;
       if (retries >= maxRetries) {
-        throw this.createStartupError(
+        const startupErr = this.createStartupError(
           'The instrumentation process cannot be initialized. ' +
             'Make sure the application under test does not crash and investigate the logcat output.' +
             (await this.formatStartupOutput()),
         );
+        await this.cleanupFailedStartup();
+        throw startupErr;
       }
       this.log.warn(
         `The instrumentation process has been unexpectedly terminated. ` +
@@ -311,12 +315,17 @@ export class UiAutomator2Server {
     this.log.debug(
       `The initialization of the instrumentation process took ` + `${timer.getDuration().asMilliSeconds.toFixed(0)}ms`,
     );
-    await this.jwproxy.command('/session', 'POST', {
-      capabilities: {
-        firstMatch: [caps],
-        alwaysMatch: {},
-      },
-    });
+    try {
+      await this.jwproxy.command('/session', 'POST', {
+        capabilities: {
+          firstMatch: [caps],
+          alwaysMatch: {},
+        },
+      });
+    } catch (err) {
+      await this.cleanupFailedStartup();
+      throw err;
+    }
   }
 
   async deleteSession(): Promise<void> {
@@ -500,6 +509,17 @@ export class UiAutomator2Server {
     await started;
   }
 
+  private async cleanupFailedStartup(): Promise<void> {
+    try {
+      await this.stopInstrumentationProcess();
+    } catch (err: any) {
+      this.log.debug(`Could not stop the instrumentation process after failed startup: ${err.message}`);
+    }
+    this.startupOutput = null;
+    this.instrumentationClosed = undefined;
+    await Promise.allSettled([this.adb.forceStop(SERVER_PACKAGE_ID), this.adb.forceStop(SERVER_TEST_PACKAGE_ID)]);
+  }
+
   private async stopInstrumentationProcess(): Promise<void> {
     try {
       if (this.instrumentationProcess?.isRunning) {
@@ -508,6 +528,7 @@ export class UiAutomator2Server {
     } finally {
       this.instrumentationProcess?.removeAllListeners();
       this.instrumentationProcess = null;
+      this.instrumentationClosed = undefined;
     }
   }
 
